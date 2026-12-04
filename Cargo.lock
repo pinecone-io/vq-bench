@@ -1939,6 +1939,7 @@ name = "vqb"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "clap",
  "faer",
  "hdf5-metno",

@@ -353,3 +353,29 @@ cargo test
 cargo run -- show quantizers                 # the new family appears
 cargo run -- run <config> --dry-run          # the config builds it
 ```
+
+### Optional TieredQ integration (Linux)
+
+The `tieredq` feature builds the [TieredQ](https://github.com/SeanPedersen/TieredQ)
+C++ codec from a local checkout. It requires a C++20 compiler, OpenMP,
+and OpenBLAS with LAPACK. For reproducible results use the tested revision:
+
+```sh
+git clone https://github.com/SeanPedersen/TieredQ.git
+git -C TieredQ checkout 254ccb58433c0938319b2ac7c738332032185159
+export TIEREDQ_ROOT="$PWD/TieredQ"
+TIEREDQ_ROOT="$TIEREDQ_ROOT" cargo run --release --features tieredq -- show quantizers
+TIEREDQ_ROOT="$TIEREDQ_ROOT" cargo run --release --features tieredq -- data get arxiv
+TIEREDQ_ROOT="$TIEREDQ_ROOT" cargo run --release --features tieredq -- run configs/tieredq-smoke.json
+```
+
+The `b` parameter specifies the code budget in bits per input dimension. The
+adapter uses the full packed layout, inner-product metric, and up to 256
+centroids. Actual storage includes both the model and five metadata bytes per
+vector. The model is deserialized for each adapter operation and codes are
+copied into a contiguous buffer for scoring and reconstruction, so reported
+latencies include that overhead. VQ-bench's Rust allocator does **not** count
+native C++ or BLAS allocations: its peak-memory results for this method are
+incomplete and must not be used for comparisons. C++ and BLAS may also create
+threads independently of VQ-bench; set `OMP_NUM_THREADS=1` and
+`OPENBLAS_NUM_THREADS=1` for the runner's thread count to control parallelism.

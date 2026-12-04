@@ -1,0 +1,13 @@
+{
+  "datasets": ["arxiv"],
+  "seed": 1,
+  "n_base": 10000,
+  "n_fit": 2000,
+  "n_eval": 100,
+  "n_reconstruct": 100,
+  "methods": [
+    { "name": "tieredq", "b": [1, 2, 4] },
+    { "name": "e_rabitq", "b": [1, 2, 4] }
+  ],
+  "metrics": ["recall", "mse_score", "mse_recon"]
+}
