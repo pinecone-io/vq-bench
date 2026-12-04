@@ -356,17 +356,14 @@ cargo run -- run <config> --dry-run          # the config builds it
 
 ### Optional TieredQ integration (Linux)
 
-The `tieredq` feature builds the [TieredQ](https://github.com/SeanPedersen/TieredQ)
-C++ codec from a local checkout. It requires a C++20 compiler, OpenMP,
-and OpenBLAS with LAPACK. For reproducible results use the tested revision:
+The `tieredq` feature builds the pinned [TieredQ Rust bindings](https://github.com/SeanPedersen/TieredQ/tree/8e2af43dd9da399e53ed46e22b70d76f0e4cc1b8/bindings/rust)
+and native C++ codec. It requires a C++20 GCC toolchain, OpenMP, and OpenBLAS
+with LAPACK. Cargo fetches the pinned TieredQ revision automatically.
 
 ```sh
-git clone https://github.com/SeanPedersen/TieredQ.git
-git -C TieredQ checkout 254ccb58433c0938319b2ac7c738332032185159
-export TIEREDQ_ROOT="$PWD/TieredQ"
-TIEREDQ_ROOT="$TIEREDQ_ROOT" cargo run --release --features tieredq -- show quantizers
-TIEREDQ_ROOT="$TIEREDQ_ROOT" cargo run --release --features tieredq -- data get arxiv
-TIEREDQ_ROOT="$TIEREDQ_ROOT" cargo run --release --features tieredq -- run configs/tieredq-smoke.json
+cargo run --release --features tieredq -- show quantizers
+cargo run --release --features tieredq -- data get arxiv
+cargo run --release --features tieredq -- run configs/tieredq-smoke.json
 ```
 
 The `b` parameter specifies the code budget in bits per input dimension. The
