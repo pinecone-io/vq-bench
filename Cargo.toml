@@ -26,8 +26,10 @@ serde_json = "1"
 hdf5 = { package = "hdf5-metno", version = "0.12", optional = true }
 # Raw H5Dread/H5Dwrite for row-block I/O (src/bin/vqb/h5.rs). Same `^0.12` requirement
 # hdf5-metno itself declares, so both resolve to one copy of the linked library.
+tieredq = { git = "https://github.com/SeanPedersen/TieredQ.git", rev = "8e2af43dd9da399e53ed46e22b70d76f0e4cc1b8", optional = true }
 hdf5-sys = { package = "hdf5-metno-sys", version = "0.12", optional = true }
 
 [features]
 default = ["hdf5"]
+tieredq = ["dep:tieredq"]
 hdf5 = ["dep:hdf5", "dep:hdf5-sys"]

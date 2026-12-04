@@ -1820,6 +1820,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tieredq"
+version = "0.1.0"
+source = "git+https://github.com/SeanPedersen/TieredQ.git?rev=8e2af43dd9da399e53ed46e22b70d76f0e4cc1b8#8e2af43dd9da399e53ed46e22b70d76f0e4cc1b8"
+dependencies = [
+ "cc",
+]
+
+[[package]]
 name = "toml_datetime"
 version = "1.1.1+spec-1.1.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1953,6 +1961,7 @@ dependencies = [
  "rayon",
  "serde",
  "serde_json",
+ "tieredq",
 ]
 
 [[package]]

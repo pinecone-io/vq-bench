@@ -1,6 +1,8 @@
 //! Quantizers: the in-tree catalog the harness runs.
 
 pub mod catalog;
+#[cfg(feature = "tieredq")]
+mod tieredq;
 mod rotation;
 
 /// Register the in-tree quantizer families: declare each `module => Type` and collect
@@ -11,7 +13,12 @@ macro_rules! quantizers {
         $(mod $module;)+
         /// Every quantizer family the harness can build.
         pub fn quantizers() -> Vec<catalog::QuantizerSpec> {
-            vec![$(catalog::QuantizerSpec::of::<$module::$ty>()),+]
+            {
+                let all = vec![$(catalog::QuantizerSpec::of::<$module::$ty>()),+];
+                #[cfg(feature = "tieredq")]
+                let all = all.into_iter().chain([catalog::QuantizerSpec::of::<tieredq::TieredQ>()]).collect();
+                all
+            }
         }
     };
 }
