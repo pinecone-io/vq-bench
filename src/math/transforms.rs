@@ -18,8 +18,8 @@ pub fn hadamard(mut block: ArrayViewMut2<f32>) {
         // three poorly-vectorized ones -- then run the large strides.
         let mut h = 1;
         if n >= 8 {
-            for chunk in row.chunks_exact_mut(8) {
-                wht8(chunk.try_into().unwrap());
+            for chunk in row.as_chunks_mut::<8>().0 {
+                wht8(chunk);
             }
             h = 8;
         }

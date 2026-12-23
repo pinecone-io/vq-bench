@@ -35,4 +35,5 @@ quantizers! {
     opq_p => OpqP,
     ezpq => Ezpq,
     tc => Tc,
+    tieredq => TieredQ,
 }

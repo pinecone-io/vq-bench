@@ -14,7 +14,7 @@ pub use batch::{
     affine_cols, affine_rows, offset_rows, outer, reciprocal, row_minmax, scale_cols, scale_rows,
     second_moment,
 };
-pub use cluster::{lloyd_1d, lloyd_kmeans, nearest_centroid};
+pub use cluster::{lloyd_1d, lloyd_kmeans, lloyd_kmeans_blocked, nearest_centroid};
 pub use ez::{ez_allocate, ez_distortion, ez_phi, ez_segment_cost, EZ_CAPACITY};
 pub use linalg::{matmul, orthogonal_procrustes, symmetric_eigen};
 pub use rng::{permutation, rademacher, random_orthogonal, seed};

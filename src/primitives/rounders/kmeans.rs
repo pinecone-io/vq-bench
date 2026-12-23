@@ -6,7 +6,7 @@
 //! Reconstruct: y --> centroid(k) + y
 //! Score: s --> <q, centroid(k)> + s
 
-use ndarray::{Array2, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView2, Axis};
 
 use crate::coding::CodeLayout;
 use crate::{coding, math, Primitive};
@@ -15,6 +15,7 @@ use crate::{coding, math, Primitive};
 pub struct Kmeans {
     centroids: usize,
     seed: u64,
+    blocked: bool,
 }
 
 /// Lloyd iterations run during `fit`.
@@ -24,7 +25,13 @@ impl Kmeans {
     /// A `centroids`-codeword Lloyd codebook (`2..=256`), seeded init.
     pub fn new(centroids: usize, seed: u64) -> Self {
         debug_assert!((2..=256).contains(&centroids));
-        Self { centroids, seed }
+        Self { centroids, seed, blocked: false }
+    }
+
+    /// Train with `lloyd_kmeans_blocked`: one seeded start, assigned in parallel row blocks.
+    pub fn with_blocked_training(mut self) -> Self {
+        self.blocked = true;
+        self
     }
 
     /// Bits to index the codebook: `ceil(log2(centroids))`.
@@ -41,6 +48,14 @@ impl Kmeans {
     /// The code layout: one packed centroid index (`dims = 1`, dim-independent).
     fn layout(&self) -> CodeLayout {
         CodeLayout::new().bits(1, self.index_bits())
+    }
+
+    /// `|centroid|^2` of each code's centroid, gathered from the k norms.
+    pub(crate) fn sq_norms(&self, model: &[u8], codes: &[&[u8]]) -> Array1<f32> {
+        let centroids = Self::centroids(model);
+        let norms: Vec<f32> = centroids.rows().into_iter().map(|c| c.dot(&c)).collect();
+        let (idx, []) = self.layout().unpack::<0>(codes);
+        idx.column(0).iter().map(|&k| norms[k as usize]).collect()
     }
 
     /// Look each vector's code up to its centroid (the reconstruction this stage owns).
@@ -61,7 +76,8 @@ impl Primitive for Kmeans {
     }
 
     fn fit(&self, vectors: ArrayView2<f32>, _queries: Option<ArrayView2<f32>>) -> Vec<u8> {
-        let centroids = math::lloyd_kmeans(vectors, self.centroids, ITERS, self.seed);
+        let train = if self.blocked { math::lloyd_kmeans_blocked } else { math::lloyd_kmeans };
+        let centroids = train(vectors, self.centroids, ITERS, self.seed);
         coding::pack_model((vectors.ncols(), centroids)) // dim first (convention), then centroids
     }
 
