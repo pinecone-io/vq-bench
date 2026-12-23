@@ -14,22 +14,23 @@ use crate::{AllocCodebook, AllocRule, CastAlloc, Center, Params, PcaRotate, Pipe
 /// The `tc` family. `alloc` picks the allocation rule: `brandt` (Brandt's Algorithm 1, the
 /// high-rate `sigma^2 4^-b` model; default) or `normal` (exact Gaussian Lloyd-Max distortion).
 /// `codebook` picks the per-component 1-D codebook: `kmeans` (Brandt, default) or `normal`
-/// (sigma-scaled Lloyd-Max grid); `max_bits` caps any one component.
+/// (sigma-scaled Lloyd-Max grid); `max_bits` caps any one component; `power` allocates on
+/// `variance^power` (default 1, the MSE weighting).
 pub struct Tc(pub Pipeline);
 
 /// Index of the `CastAlloc` stage in the pipeline.
 const ALLOC_STAGE: usize = 2;
 
 impl Tc {
-    /// Center, rotate onto the principal axes, then `CastAlloc` at `bits` average bits per
-    /// dim with per-component widths in `0..=max_bits`.
-    pub fn pipeline(
+    /// `CastAlloc` at `bits` average bits per dim with per-component widths in
+    /// `0..=max_bits`, allocating on `variance^power`.
+    pub fn cast(
         bits: f32,
         rule: AllocRule,
         codebook: AllocCodebook,
         max_bits: u8,
-        dim: usize,
-    ) -> Result<Pipeline> {
+        power: f32,
+    ) -> Result<CastAlloc> {
         ensure!(
             (1..=CodeLayout::MAX_BITS).contains(&max_bits),
             "max_bits must be in 1..={}, got {max_bits}",
@@ -39,13 +40,15 @@ impl Tc {
             bits > 0.0 && bits <= max_bits as f32,
             "bits must be in (0, max_bits={max_bits}], got {bits}"
         );
+        ensure!(power > 0.0, "power must be positive, got {power}");
+        Ok(CastAlloc::new(bits, codebook, max_bits).with_rule(rule).with_power(power))
+    }
+
+    /// Center, rotate onto the principal axes, then `cast`.
+    pub fn pipeline(cast: CastAlloc, dim: usize) -> Result<Pipeline> {
         Pipeline::new(
             dim,
-            vec![
-                Box::new(Center),
-                Box::new(PcaRotate::default()),
-                Box::new(CastAlloc::new(bits, codebook, max_bits).with_rule(rule)),
-            ],
+            vec![Box::new(Center), Box::new(PcaRotate::default()), Box::new(cast)],
         )
     }
 }
@@ -80,7 +83,7 @@ impl Quantizer for Tc {
     }
 
     fn params() -> &'static [&'static str] {
-        &["bits", "alloc", "codebook", "max_bits"]
+        &["bits", "alloc", "codebook", "max_bits", "power"]
     }
 
     fn describe() -> &'static str {
@@ -88,13 +91,14 @@ impl Quantizer for Tc {
     }
 
     fn build(p: &Params, _seed: u64, dim: usize) -> Result<Self> {
-        Ok(Self(Self::pipeline(
+        let cast = Self::cast(
             get(p, "bits")?,
             get_or(p, "alloc", AllocRule::Brandt)?,
             get_or(p, "codebook", AllocCodebook::Kmeans)?,
             get_or(p, "max_bits", CodeLayout::MAX_BITS)?,
-            dim,
-        )?))
+            get_or(p, "power", 1.0)?,
+        )?;
+        Ok(Self(Self::pipeline(cast, dim)?))
     }
 
     crate::pipeline_quantizer!();
@@ -141,6 +145,8 @@ mod tests {
         assert!(tc(&[("bits", json!(2)), ("codebook", json!("lattice"))], 8).is_err());
         assert!(tc(&[("bits", json!(2)), ("alloc", json!("otc"))], 8).is_err());
         assert!(tc(&[("bits", json!(2)), ("alloc", json!("normal"))], 8).is_ok());
+        assert!(tc(&[("bits", json!(2)), ("power", json!(0))], 8).is_err());
+        assert!(tc(&[("bits", json!(2)), ("power", json!(1.5))], 8).is_ok());
         assert!(tc(&[("bits", json!(2))], 8).is_ok());
         assert!(tc(
             &[

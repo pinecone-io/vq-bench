@@ -1,0 +1,24 @@
+{
+  "datasets": ["yahoo", "llama"],
+  "seed": 1,
+  "n_fit": 25000,
+  "n_reconstruct": 10000,
+  "n_eval": 1000,
+  "k": [1, 10],
+  "methods": [
+    { "name": "tc", "bits": [1, 2, 4] },
+    { "name": "tc", "bits": [1, 2, 4], "alloc": "normal", "codebook": "normal" },
+    { "name": "tc", "bits": [1, 2, 4], "alloc": "normal", "codebook": "normal", "power": 1.5 },
+    { "name": "tieredq", "bits": [1, 2, 4], "correct": false, "rotate": false, "rescale": false },
+    { "name": "tieredq", "bits": [1, 2, 4], "rotate": false, "rescale": false },
+    { "name": "tieredq", "bits": [1, 2, 4], "rescale": false },
+    { "name": "tieredq", "bits": [1, 2, 4] },
+    { "name": "tieredq", "bits": [1, 2, 4], "centroids": 0, "correct": false },
+    { "name": "tieredq", "bits": [1, 2, 4], "correct": false },
+    { "name": "tieredq", "bits": [1, 2, 4], "rotate": false },
+    { "name": "tieredq", "bits": [1, 2, 4], "power": 1.0 },
+    { "name": "pq", "centroids": 256, "section_dim": [8, 4, 2] },
+    { "name": "opq", "centroids": 256, "section_dim": [8, 4, 2] }
+  ],
+  "metrics": ["recall", "mse_score", "mse_recon"]
+}

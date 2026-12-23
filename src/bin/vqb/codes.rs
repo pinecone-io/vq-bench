@@ -459,8 +459,8 @@ fn read_offsets(
     let mut offsets = Vec::with_capacity(n + 1);
     let mut end = 0u64;
     offsets.push(end);
-    for len in raw.chunks_exact(4) {
-        end += u64::from(u32::from_le_bytes(len.try_into().unwrap()));
+    for &len in raw.as_chunks::<4>().0 {
+        end += u64::from(u32::from_le_bytes(len));
         offsets.push(end);
     }
     if end != code_bytes {
