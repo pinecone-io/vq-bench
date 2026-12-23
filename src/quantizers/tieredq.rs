@@ -88,7 +88,7 @@ impl TieredQ {
         if ideas.centroids == 0 {
             return Ok(residual);
         }
-        let kmeans = Kmeans::new(ideas.centroids, seed);
+        let kmeans = Kmeans::new(ideas.centroids, seed).with_blocked_training();
         let stages: Vec<Box<dyn Primitive>> = if ideas.correct {
             vec![Box::new(KmeansCorrected::new(kmeans, residual))]
         } else {

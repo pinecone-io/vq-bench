@@ -333,6 +333,143 @@ impl MixedLayout {
     }
 }
 
+/// Split a mixed code carrying one trailing scalar into its packed levels and that scalar.
+pub(crate) fn split_scalar(code: &[u8]) -> (&[u8], f32) {
+    let (levels, scalar) = code.split_last_chunk::<4>().expect("code carries a scalar");
+    (levels, f32::from_le_bytes(*scalar))
+}
+
+/// Per-query compiled lookup tables for branchless scoring directly over packed `MixedLayout`
+/// payloads: contiguous 8-bit bytes and nibble-aligned 4-bit groups become flat slice scans,
+/// and remaining fields split into 1-byte and 2-byte unaligned loads.
+pub(crate) struct PackedLut {
+    table: Vec<f32>,
+    byte_runs: Vec<(usize, usize, usize)>,
+    nibble_runs: Vec<(usize, usize, usize)>,
+    bits1: Vec<(u32, u8, u8, u32)>,
+    bits2: Vec<(u32, u8, u16, u32)>,
+}
+
+impl PackedLut {
+    /// Build a grouped scanner from per-position widths (`1..=8`) and concatenated per-coord LUTs.
+    pub(crate) fn new(widths: &[u8], raw_lut: &[f32]) -> Self {
+        let mut table = Vec::with_capacity(raw_lut.len() + widths.len() * 8);
+        let mut byte_runs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut nibble_runs: Vec<(usize, usize, usize)> = Vec::new();
+        let mut bits1 = Vec::new();
+        let mut bits2 = Vec::new();
+        let (mut i, mut bit_pos, mut raw_off) = (0usize, 0usize, 0usize);
+        while i < widths.len() {
+            if bit_pos.is_multiple_of(8) {
+                let byte_idx = bit_pos / 8;
+                if widths[i] == 8 {
+                    let lut_start = table.len();
+                    table.extend_from_slice(&raw_lut[raw_off..raw_off + 256]);
+                    match byte_runs.last_mut() {
+                        Some((start, count, _)) if *start + *count == byte_idx => *count += 1,
+                        _ => byte_runs.push((byte_idx, 1, lut_start)),
+                    }
+                    i += 1;
+                    bit_pos += 8;
+                    raw_off += 256;
+                    continue;
+                }
+                if let Some((i1, o1, lo)) = Self::take_nibble(widths, raw_lut, i, raw_off) {
+                    if let Some((i2, o2, hi)) = Self::take_nibble(widths, raw_lut, i1, o1) {
+                        let lut_start = table.len();
+                        table.extend_from_slice(&lo);
+                        table.extend_from_slice(&hi);
+                        match nibble_runs.last_mut() {
+                            Some((start, count, _)) if *start + *count == byte_idx => *count += 1,
+                            _ => nibble_runs.push((byte_idx, 1, lut_start)),
+                        }
+                        i = i2;
+                        bit_pos += 8;
+                        raw_off = o2;
+                        continue;
+                    }
+                }
+            }
+            let w = widths[i];
+            let count = 1usize << w;
+            let byte_idx = (bit_pos / 8) as u32;
+            let shift = (bit_pos % 8) as u8;
+            let lut_off = table.len() as u32;
+            table.extend_from_slice(&raw_lut[raw_off..raw_off + count]);
+            if shift + w <= 8 {
+                bits1.push((byte_idx, shift, ((1u16 << w) - 1) as u8, lut_off));
+            } else {
+                bits2.push((byte_idx, shift, (1u16 << w) - 1, lut_off));
+            }
+            i += 1;
+            bit_pos += w as usize;
+            raw_off += count;
+        }
+        Self { table, byte_runs, nibble_runs, bits1, bits2 }
+    }
+
+    /// Fold a prefix of `widths[i..]` whose widths sum to 4 bits into one 16-entry LUT.
+    fn take_nibble(
+        widths: &[u8], raw_lut: &[f32], start: usize, start_off: usize,
+    ) -> Option<(usize, usize, [f32; 16])> {
+        let mut i = start;
+        let mut off = start_off;
+        let mut total = 0u8;
+        let mut out = [0.0f32; 16];
+        let mut filled = 1usize;
+        while i < widths.len() && total < 4 {
+            let w = widths[i];
+            if total + w > 4 { return None; }
+            let count = 1usize << w;
+            let vals = &raw_lut[off..off + count];
+            if filled == 1 {
+                out[..count].copy_from_slice(vals);
+            } else {
+                for (hi, &v) in vals.iter().enumerate().rev() {
+                    let dst = hi * filled;
+                    for lo in 0..filled {
+                        out[dst + lo] = out[lo] + v;
+                    }
+                }
+            }
+            filled *= count;
+            total += w;
+            off += count;
+            i += 1;
+        }
+        (total == 4).then_some((i, off, out))
+    }
+
+    /// Score one packed payload (levels only, no trailing scalar).
+    #[inline]
+    pub(crate) fn score_payload(&self, code: &[u8]) -> f32 {
+        let mut score = 0.0f32;
+        for &(byte_start, count, lut_start) in &self.byte_runs {
+            let lut = &self.table[lut_start..lut_start + count * 256];
+            for (chunk, &b) in lut.as_chunks::<256>().0.iter().zip(&code[byte_start..byte_start + count]) {
+                score += chunk[b as usize];
+            }
+        }
+        for &(byte_start, count, lut_start) in &self.nibble_runs {
+            let lut = &self.table[lut_start..lut_start + count * 32];
+            for (chunk, &b) in lut.as_chunks::<32>().0.iter().zip(&code[byte_start..byte_start + count]) {
+                score += chunk[(b & 0x0f) as usize] + chunk[16 + (b >> 4) as usize];
+            }
+        }
+        for &(byte_idx, shift, mask, lut_off) in &self.bits1 {
+            let v = (code[byte_idx as usize] >> shift) & mask;
+            score += self.table[lut_off as usize + v as usize];
+        }
+        for &(byte_idx, shift, mask, lut_off) in &self.bits2 {
+            let idx = byte_idx as usize;
+            let word = u16::from_le_bytes([code[idx], code[idx + 1]]);
+            let v = (word >> shift) & mask;
+            score += self.table[lut_off as usize + v as usize];
+        }
+        score
+    }
+}
+
 // --- per-vector code engine (private; reached only via CodeLayout) ---------
 //
 // Blocks are appended to each per-vector buffer: bit-packed levels then trailing
@@ -427,6 +564,30 @@ fn unpack_bits_into(bytes: &[u8], widths: impl Iterator<Item = u32>, out: &mut V
 mod tests {
     use super::*;
     use ndarray::array;
+
+    #[test]
+    fn packed_lookup_matches_unpacked_levels() {
+        let widths = vec![8, 8, 4, 4, 2, 2, 1, 1, 1, 1, 3, 5, 7, 6, 1, 3, 2];
+        let layout = MixedLayout::new(widths.clone()).scalars(1);
+        let levels = Array2::from_shape_fn((3, widths.len()), |(i, j)| {
+            ((i * 13 + j * 7 + 5) as u32) % (1u32 << widths[j])
+        });
+        let factors = array![0.75, 1.25, -0.5];
+        let codes = layout.pack(levels.view(), &[factors.view()]);
+        let lut_len: usize = widths.iter().map(|&b| 1usize << b).sum();
+        let lut: Vec<f32> = (0..lut_len).map(|i| (i as f32 * 0.013).sin()).collect();
+        let compiled = PackedLut::new(&widths, &lut);
+        for (i, code) in codes.iter().enumerate() {
+            let mut offset = 0;
+            let expected: f32 = levels.row(i).iter().zip(&widths).map(|(&l, &b)| {
+                let value = lut[offset + l as usize];
+                offset += 1 << b;
+                value
+            }).sum();
+            let (payload, factor) = split_scalar(code);
+            assert!((compiled.score_payload(payload) * factor - expected * factors[i]).abs() < 1e-4);
+        }
+    }
 
     #[test]
     fn f32s_round_trip() {

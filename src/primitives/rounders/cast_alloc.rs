@@ -19,9 +19,10 @@
 //! Assumes a centered, decorrelated input: compose `center` and `pca_rotate` in front
 //! (Brandt, "Transform coding for fast approximate nearest neighbor search", CVPR 2010).
 
-use ndarray::{Array1, Array2, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView1, ArrayView2, Axis};
+use rayon::prelude::*;
 
-use crate::coding::MixedLayout;
+use crate::coding::{MixedLayout, PackedLut};
 use crate::{codebooks, coding, math, Primitive};
 
 /// The 1-D codebook a coded coordinate gets: Lloyd k-means learned on that coordinate
@@ -68,9 +69,9 @@ const LM_GAIN: [f32; 8] = [
 /// `rescale` gains: `GAIN_POINTS` log-spaced points over `2^-GAIN_OCTAVES..=2^GAIN_OCTAVES`.
 const GAIN_POINTS: usize = 49;
 const GAIN_OCTAVES: f64 = 1.0;
-/// The search tries every `COARSE_STRIDE`-th gain plus the last, then the `FINE_RADIUS`
-/// gains on either side of the coarse winner (TieredQ's coarse-to-fine pass).
-const COARSE_STRIDE: usize = 7;
+/// Coarse grid points (stride 7 across 0..=48) followed by `FINE_RADIUS` neighbors
+/// on either side of the coarse winner (TieredQ's coarse-to-fine pass).
+const COARSE_POINTS: [usize; 8] = [0, 7, 14, 21, 28, 35, 42, 48];
 const FINE_RADIUS: usize = 3;
 /// `|<x, level>|` at or below which a vector's factor is 0 rather than a blow-up.
 const MIN_DOT: f64 = 1e-12;
@@ -142,63 +143,288 @@ fn gain(p: usize) -> f64 {
     2f64.powf(GAIN_OCTAVES * (2.0 * p as f64 / (GAIN_POINTS - 1) as f64 - 1.0))
 }
 
-/// Round `z * scale` with each coordinate's N(0,1) book into `levels`; return
-/// `(<x, codeword>, |codeword|^2)` for the codeword `sigma * book[level]`.
-fn round_scaled(
-    x: &[f32],
-    z: &[f64],
-    sigma: &[f32],
-    books: &[&[f32]],
-    scale: f64,
-    levels: &mut [u32],
-) -> (f64, f64) {
-    let (mut dot, mut norm) = (0.0, 0.0);
-    for j in 0..x.len() {
-        let l = codebooks::nearest(books[j], (z[j] * scale) as f32);
-        levels[j] = l as u32;
-        let c = books[j][l] as f64 * sigma[j] as f64;
-        dot += x[j] as f64 * c;
-        norm += c * c;
-    }
-    (dot, norm)
+/// Exact O(1) monotone bucket index + L1-resident approximate level LUT for 5-8 bit tiers,
+/// matching TieredQ's `QuantizeBucketTable` (keeps 7-8 bit tiers discrete during grid search).
+struct BucketTable {
+    thresholds: Vec<f32>,
+    approx_levels: Vec<f32>,
+    lo: [u16; Self::NUM_BUCKETS],
+    hi: [u16; Self::NUM_BUCKETS],
+    x_min: f32,
+    x_max: f32,
+    inv_step: f32,
+    approx_inv_step: f32,
+    max_code: usize,
 }
 
-/// TieredQ's per-vector gain search over one vector's coded coordinates `x`: write the
-/// levels whose codeword has the smallest angle to `x` and return its factor
-/// `|x|^2 / <x, codeword>`.
-fn gain_search(x: &[f32], sigma: &[f32], books: &[&[f32]], levels: &mut [u32]) -> f32 {
-    let z: Vec<f64> = x.iter().zip(sigma).map(|(&v, &s)| v as f64 / s as f64).collect();
-    let rms = (z.iter().map(|v| v * v).sum::<f64>() / z.len() as f64).sqrt() + f64::MIN_POSITIVE;
-    let mut best = (f64::NEG_INFINITY, 0usize); // (cos^2 * |x|^2, grid point)
-    let mut consider = |p: usize, best: &mut (f64, usize)| {
-        let (dot, norm) = round_scaled(x, &z, sigma, books, gain(p) / rms, levels);
-        let energy = dot * dot / norm.max(f64::MIN_POSITIVE);
-        if energy > best.0 || (energy == best.0 && p < best.1) {
-            *best = (energy, p);
+impl BucketTable {
+    const NUM_BUCKETS: usize = 1024;
+    const APPROX_SIZE: usize = 2048;
+
+    fn new(levels: &[f32], thresholds: Vec<f32>) -> Self {
+        let max_code = thresholds.len();
+        let x_min = thresholds[0];
+        let x_max = thresholds[max_code - 1];
+        let span = x_max - x_min;
+        let inv_step = (Self::NUM_BUCKETS - 1) as f32 / span;
+        let d_inv = f64::from(inv_step);
+        let mut lo = [0u16; Self::NUM_BUCKETS];
+        let mut hi = [0u16; Self::NUM_BUCKETS];
+        for k in 0..Self::NUM_BUCKETS {
+            let b_lo = (f64::from(x_min) + (k as f64 - 0.02) / d_inv) as f32;
+            let b_hi = (f64::from(x_min) + (k as f64 + 1.02) / d_inv) as f32;
+            lo[k] = if k == 0 { 0 } else { thresholds.partition_point(|&t| t < b_lo) as u16 };
+            hi[k] = if k + 1 == Self::NUM_BUCKETS {
+                max_code as u16
+            } else {
+                thresholds.partition_point(|&t| t < b_hi) as u16
+            };
         }
-    };
-    let mut coarse: Vec<usize> = (0..GAIN_POINTS).step_by(COARSE_STRIDE).collect();
-    if coarse.last() != Some(&(GAIN_POINTS - 1)) {
-        coarse.push(GAIN_POINTS - 1);
-    }
-    for p in coarse {
-        consider(p, &mut best);
-    }
-    let center = best.1;
-    for offset in 1..=FINE_RADIUS {
-        if center >= offset {
-            consider(center - offset, &mut best);
+        let approx_inv_step = (Self::APPROX_SIZE - 2) as f32 / span;
+        let a_inv = f64::from(approx_inv_step);
+        let mut approx_levels = vec![0.0f32; Self::APPROX_SIZE];
+        approx_levels[0] = levels[0];
+        approx_levels[Self::APPROX_SIZE - 1] = levels[max_code];
+        for (k, slot) in approx_levels[1..Self::APPROX_SIZE - 1].iter_mut().enumerate() {
+            let x_mid = (f64::from(x_min) + (k as f64 + 0.5) / a_inv) as f32;
+            let code = thresholds.partition_point(|&t| t < x_mid);
+            *slot = levels[code];
         }
-        if center + offset < GAIN_POINTS {
-            consider(center + offset, &mut best);
+        Self { thresholds, approx_levels, lo, hi, x_min, x_max, inv_step, approx_inv_step, max_code }
+    }
+
+    #[inline]
+    fn quantize_exact(&self, value: f32) -> usize {
+        if value <= self.x_min || value.is_nan() { return 0; }
+        if value > self.x_max { return self.max_code; }
+        let idx = (((value - self.x_min) * self.inv_step) as usize).min(Self::NUM_BUCKETS - 1);
+        let mut code = self.lo[idx] as usize;
+        let end = self.hi[idx] as usize;
+        while code < end && value > self.thresholds[code] {
+            code += 1;
+        }
+        code
+    }
+}
+
+/// Precomputed per-batch tier geometry and codebooks for fast 8-wide gain search.
+struct RescalePlan {
+    coded: Vec<usize>,
+    sigma: Vec<f32>,
+    inv_sigma: Vec<f32>,
+    sigma_sq: Vec<f32>,
+    widths: Vec<u8>,
+    tier1: Vec<usize>,
+    tier2: Vec<usize>,
+    tier3: Vec<usize>,
+    tier4: Vec<usize>,
+    wide: Vec<(u8, Vec<usize>)>,
+    levels: Vec<Vec<f32>>,
+    thresholds: Vec<Vec<f32>>,
+    buckets: Vec<Option<BucketTable>>,
+    gains: [f64; GAIN_POINTS],
+}
+
+impl RescalePlan {
+    fn new(fitted: &Fitted, max_bits: u8) -> Self {
+        let coded = fitted.coded();
+        let sigma = fitted.table.to_vec();
+        let inv_sigma: Vec<f32> = sigma.iter().map(|&s| if s > 0.0 { 1.0 / s } else { 0.0 }).collect();
+        let sigma_sq: Vec<f32> = sigma.iter().map(|&s| s * s).collect();
+        let widths: Vec<u8> = coded.iter().map(|&j| fitted.widths[j]).collect();
+        let mut by_width: Vec<Vec<usize>> = vec![Vec::new(); max_bits as usize + 1];
+        for (c, &b) in widths.iter().enumerate() {
+            by_width[b as usize].push(c);
+        }
+        let mut levels = vec![Vec::new(); max_bits as usize + 1];
+        let mut thresholds = vec![Vec::new(); max_bits as usize + 1];
+        let mut buckets: Vec<Option<BucketTable>> = (0..=max_bits).map(|_| None).collect();
+        for b in 1..=max_bits as usize {
+            if by_width[b].is_empty() { continue; }
+            let lv = codebooks::lloyd_max_normal(1usize << b);
+            let th: Vec<f32> = lv.windows(2)
+                .map(|w| ((f64::from(w[0]) + f64::from(w[1])) * 0.5) as f32)
+                .collect();
+            if b >= 5 {
+                buckets[b] = Some(BucketTable::new(&lv, th.clone()));
+            }
+            levels[b] = lv;
+            thresholds[b] = th;
+        }
+        let tier1 = std::mem::take(&mut by_width[1]);
+        let tier2 = if max_bits >= 2 { std::mem::take(&mut by_width[2]) } else { Vec::new() };
+        let tier3 = if max_bits >= 3 { std::mem::take(&mut by_width[3]) } else { Vec::new() };
+        let tier4 = if max_bits >= 4 { std::mem::take(&mut by_width[4]) } else { Vec::new() };
+        let wide = (5..=max_bits as usize)
+            .filter_map(|b| {
+                let cols = std::mem::take(&mut by_width[b]);
+                (!cols.is_empty()).then_some((b as u8, cols))
+            })
+            .collect();
+        Self {
+            coded, sigma, inv_sigma, sigma_sq, widths, tier1, tier2, tier3, tier4, wide,
+            levels, thresholds, buckets, gains: std::array::from_fn(gain),
         }
     }
-    let (dot, _) = round_scaled(x, &z, sigma, books, gain(best.1) / rms, levels);
-    let square: f64 = x.iter().map(|&v| v as f64 * v as f64).sum();
-    if dot.abs() > MIN_DOT {
-        (square / dot) as f32
-    } else {
-        0.0
+
+    /// Score 8 candidate scales simultaneously; fixed 8-lane inner loops auto-vectorize.
+    fn score_8(
+        &self, scales: [f32; 8], const_dot: f32, const_norm: f32,
+        z: &[f32], v_sigma: &[f32],
+    ) -> ([f32; 8], [f32; 8]) {
+        let mut dots = [const_dot; 8];
+        let mut norms = [const_norm; 8];
+        if !self.tier2.is_empty() {
+            let th = &self.thresholds[2];
+            let lv = &self.levels[2];
+            let (t0, t1, t2) = (th[0], th[1], th[2]);
+            let (l0, l1, l2, l3) = (lv[0], lv[1], lv[2], lv[3]);
+            for &c in &self.tier2 {
+                let (zj, vs, ss) = (z[c], v_sigma[c], self.sigma_sq[c]);
+                for k in 0..8 {
+                    let v = zj * scales[k];
+                    let mut level = if v > t0 { l1 } else { l0 };
+                    if v > t1 { level = l2; }
+                    if v > t2 { level = l3; }
+                    dots[k] += level * vs;
+                    norms[k] += level * level * ss;
+                }
+            }
+        }
+        if !self.tier3.is_empty() {
+            let th = &self.thresholds[3];
+            let lv = &self.levels[3];
+            let (t0, t1, t2, t3, t4, t5, t6) = (th[0], th[1], th[2], th[3], th[4], th[5], th[6]);
+            let (l0, l1, l2, l3, l4, l5, l6, l7) =
+                (lv[0], lv[1], lv[2], lv[3], lv[4], lv[5], lv[6], lv[7]);
+            for &c in &self.tier3 {
+                let (zj, vs, ss) = (z[c], v_sigma[c], self.sigma_sq[c]);
+                for k in 0..8 {
+                    let v = zj * scales[k];
+                    let l01 = if v > t0 { l1 } else { l0 };
+                    let l23 = if v > t2 { l3 } else { l2 };
+                    let l45 = if v > t4 { l5 } else { l4 };
+                    let l67 = if v > t6 { l7 } else { l6 };
+                    let lo = if v > t1 { l23 } else { l01 };
+                    let hi = if v > t5 { l67 } else { l45 };
+                    let level = if v > t3 { hi } else { lo };
+                    dots[k] += level * vs;
+                    norms[k] += level * level * ss;
+                }
+            }
+        }
+        if !self.tier4.is_empty() {
+            let th = &self.thresholds[4];
+            let lv = &self.levels[4];
+            for &c in &self.tier4 {
+                let (zj, vs, ss) = (z[c], v_sigma[c], self.sigma_sq[c]);
+                for k in 0..8 {
+                    let v = zj * scales[k];
+                    let mut idx = usize::from(v > th[7]) << 3;
+                    idx |= usize::from(v > th[idx + 3]) << 2;
+                    idx |= usize::from(v > th[idx + 1]) << 1;
+                    idx |= usize::from(v > th[idx]);
+                    let level = lv[idx];
+                    dots[k] += level * vs;
+                    norms[k] += level * level * ss;
+                }
+            }
+        }
+        for (b, cols) in &self.wide {
+            let bucket = self.buckets[*b as usize].as_ref().unwrap();
+            let (x_min, inv) = (bucket.x_min, bucket.approx_inv_step);
+            let approx = bucket.approx_levels.as_slice();
+            let hi_idx = (BucketTable::APPROX_SIZE - 1) as f32;
+            for &c in cols {
+                let (zj, vs, ss) = (z[c], v_sigma[c], self.sigma_sq[c]);
+                for k in 0..8 {
+                    let t = (zj * scales[k] - x_min) * inv + 1.0;
+                    let idx = if t >= hi_idx {
+                        BucketTable::APPROX_SIZE - 1
+                    } else if t > 0.0 {
+                        t as usize
+                    } else {
+                        0
+                    };
+                    let level = approx[idx];
+                    dots[k] += level * vs;
+                    norms[k] += level * level * ss;
+                }
+            }
+        }
+        (dots, norms)
+    }
+
+    /// Coarse-to-fine gain search for one row using reused scratch buffers.
+    fn encode_row(
+        &self, x: &[f32], z: &mut [f32], v_sigma: &mut [f32], out_levels: &mut [u32],
+    ) -> f32 {
+        let mut z_sq = 0.0f64;
+        let mut square = 0.0f64;
+        for j in 0..x.len() {
+            let xj = x[j];
+            let zj = xj * self.inv_sigma[j];
+            z[j] = zj;
+            v_sigma[j] = xj * self.sigma[j];
+            z_sq += f64::from(zj) * f64::from(zj);
+            square += f64::from(xj) * f64::from(xj);
+        }
+        let rms = (z_sq / x.len().max(1) as f64).sqrt() + f64::MIN_POSITIVE;
+        // Symmetric 1-bit normal levels are invariant to every positive scale.
+        let (mut const_dot, mut const_norm) = (0.0f32, 0.0f32);
+        if !self.tier1.is_empty() {
+            let l1 = self.levels[1][1];
+            let l1_sq = l1 * l1;
+            for &c in &self.tier1 {
+                let lv = if z[c] > 0.0 { l1 } else { -l1 };
+                const_dot += v_sigma[c] * lv;
+                const_norm += self.sigma_sq[c] * l1_sq;
+            }
+        }
+        let mut best = (f64::NEG_INFINITY, 0usize);
+        let update = |best: &mut (f64, usize), points: &[usize], (dots, norms): ([f32; 8], [f32; 8])| {
+            for (k, &p) in points.iter().enumerate() {
+                let d = f64::from(dots[k]);
+                let n = f64::from(norms[k]).max(f64::MIN_POSITIVE);
+                let energy = d * d / n;
+                if energy > best.0 || (energy == best.0 && p < best.1) {
+                    *best = (energy, p);
+                }
+            }
+        };
+        let coarse_scales = COARSE_POINTS.map(|p| (self.gains[p] / rms) as f32);
+        let scored = self.score_8(coarse_scales, const_dot, const_norm, z, v_sigma);
+        update(&mut best, &COARSE_POINTS, scored);
+
+        let center = best.1;
+        let mut fine = [center; 8];
+        let mut nf = 0usize;
+        for offset in 1..=FINE_RADIUS {
+            if center >= offset { fine[nf] = center - offset; nf += 1; }
+            if center + offset < GAIN_POINTS { fine[nf] = center + offset; nf += 1; }
+        }
+        if nf > 0 {
+            let fine_scales = fine.map(|p| (self.gains[p] / rms) as f32);
+            let scored = self.score_8(fine_scales, const_dot, const_norm, z, v_sigma);
+            update(&mut best, &fine[..nf], scored);
+        }
+
+        let scale = (self.gains[best.1] / rms) as f32;
+        let mut dot = 0.0f64;
+        for j in 0..x.len() {
+            let b = self.widths[j] as usize;
+            let code = match b {
+                1 => usize::from(z[j] > 0.0),
+                2..=4 => {
+                    let v = z[j] * scale;
+                    self.thresholds[b].partition_point(|&t| t < v)
+                }
+                _ => self.buckets[b].as_ref().unwrap().quantize_exact(z[j] * scale),
+            };
+            out_levels[j] = code as u32;
+            dot += f64::from(x[j]) * f64::from(self.levels[b][code]) * f64::from(self.sigma[j]);
+        }
+        if dot.abs() > MIN_DOT { (square / dot) as f32 } else { 0.0 }
     }
 }
 
@@ -270,6 +496,36 @@ impl CastAlloc {
         }
     }
 
+    fn allocate_moments(&self, moments: &[f32]) -> Vec<u8> {
+        let weights: Vec<f32> = moments.iter().map(|&s2| s2.max(0.0).powf(self.power)).collect();
+        allocate(&weights, (self.bits * moments.len() as f32).round() as usize,
+            self.max_bits, self.rule)
+    }
+
+    fn rotations(&self, widths: &[u8]) -> Vec<Array2<f32>> {
+        match self.rotation_seed {
+            None => Vec::new(),
+            Some(seed) => groups(widths).par_iter().map(|(w, cols)| {
+                math::random_orthogonal(&mut math::seed(seed.wrapping_add(*w as u64)), cols.len())
+            }).collect(),
+        }
+    }
+
+    fn fit_table(&self, vectors: ArrayView2<f32>, widths: &[u8]) -> Array1<f32> {
+        let variances = second_moments(vectors);
+        let mut table = Vec::new();
+        for (j, &b) in widths.iter().enumerate().filter(|(_, &b)| b > 0) {
+            match self.codebook {
+                AllocCodebook::Kmeans => {
+                    let col: Vec<f32> = vectors.column(j).iter().copied().collect();
+                    table.extend(math::lloyd_1d(&col, 1usize << b, ITERS));
+                }
+                AllocCodebook::Normal => table.push(variances[j].sqrt()),
+            }
+        }
+        Array1::from(table)
+    }
+
     /// The fitted model: rotations follow the level table only when `rotate` is on.
     fn fitted(&self, model: &[u8]) -> Fitted {
         let (dim, widths, table, rotations) = match self.rotation_seed {
@@ -338,24 +594,38 @@ impl CastAlloc {
     }
 
     /// Levels and factors of `x` (already rotated) under `rescale`: the gain search per vector.
-    fn encode_rescaled(&self, fitted: &Fitted, x: &Array2<f32>) -> (Array2<u32>, Array1<f32>) {
-        let coded = fitted.coded();
-        let sigma = fitted.table.to_vec(); // one sigma per coded coordinate
-        let tables: Vec<Vec<f32>> = (0..=self.max_bits)
-            .map(|b| codebooks::lloyd_max_normal(1usize << b))
-            .collect();
-        let books: Vec<&[f32]> = coded
-            .iter()
-            .map(|&j| tables[fitted.widths[j] as usize].as_slice())
-            .collect();
-        let mut levels = Array2::<u32>::zeros((x.nrows(), coded.len()));
+    fn encode_rescaled(&self, fitted: &Fitted, x: ArrayView2<f32>) -> (Array2<u32>, Array1<f32>) {
+        let plan = RescalePlan::new(fitted, self.max_bits);
+        let m = plan.coded.len();
+        let all_coded = m == fitted.dim;
+        let mut levels = Array2::<u32>::zeros((x.nrows(), m));
         let mut factors = Array1::zeros(x.nrows());
+        let mut values = vec![0.0f32; m];
+        let mut z = vec![0.0f32; m];
+        let mut v_sigma = vec![0.0f32; m];
         for (i, row) in x.rows().into_iter().enumerate() {
-            let values: Vec<f32> = coded.iter().map(|&j| row[j]).collect();
             let out = levels.row_mut(i).into_slice().expect("row-major levels");
-            factors[i] = gain_search(&values, &sigma, &books, out);
+            let slice = if all_coded {
+                if let Some(s) = row.as_slice() { s } else {
+                    for (dst, &v) in values.iter_mut().zip(row) { *dst = v; }
+                    &values
+                }
+            } else {
+                for (dst, &j) in values.iter_mut().zip(&plan.coded) { *dst = row[j]; }
+                &values
+            };
+            factors[i] = plan.encode_row(slice, &mut z, &mut v_sigma, out);
         }
         (levels, factors)
+    }
+
+    /// `q_j * level` for every coded coordinate's levels, compiled for one rotated query.
+    fn packed_lut(&self, widths: &[u8], codebooks: &[Vec<f32>], query: ArrayView1<f32>) -> PackedLut {
+        let mut raw = Vec::with_capacity(codebooks.iter().map(Vec::len).sum());
+        for (levels, &q) in codebooks.iter().zip(query) {
+            raw.extend(levels.iter().map(|&c| q * c));
+        }
+        PackedLut::new(widths, &raw)
     }
 
     /// Look each code up to its codeword (the reconstruction this stage owns).
@@ -385,40 +655,12 @@ impl Primitive for CastAlloc {
 
     fn fit(&self, vectors: ArrayView2<f32>, _queries: Option<ArrayView2<f32>>) -> Vec<u8> {
         let d = vectors.ncols();
-        let weights: Vec<f32> = second_moments(vectors)
-            .iter()
-            .map(|&s2| s2.powf(self.power))
-            .collect();
-        let widths = allocate(
-            &weights,
-            (self.bits * d as f32).round() as usize,
-            self.max_bits,
-            self.rule,
-        );
-        let rotations: Vec<Array2<f32>> = match self.rotation_seed {
-            None => Vec::new(),
-            Some(seed) => groups(&widths)
-                .iter()
-                .map(|(w, cols)| {
-                    math::random_orthogonal(&mut math::seed(seed.wrapping_add(*w as u64)), cols.len())
-                })
-                .collect(),
-        };
+        let widths = self.allocate_moments(&second_moments(vectors));
+        let rotations = self.rotations(&widths);
         // Rotation spreads each group's variance, so the codebooks fit the turned coordinates.
         let mut x = vectors.to_owned();
         rotate_groups(&rotations, &widths, &mut x, false);
-        let variances = second_moments(x.view());
-        let mut table = Vec::new();
-        for (j, &b) in widths.iter().enumerate().filter(|(_, &b)| b > 0) {
-            match self.codebook {
-                AllocCodebook::Kmeans => {
-                    let col: Vec<f32> = x.column(j).iter().copied().collect();
-                    table.extend(math::lloyd_1d(&col, 1usize << b, ITERS));
-                }
-                AllocCodebook::Normal => table.push(variances[j].sqrt()),
-            }
-        }
-        let table = Array1::from(table);
+        let table = self.fit_table(x.view(), &widths);
         match self.rotation_seed {
             Some(_) => coding::pack_model((d, widths, table, rotations)),
             None => coding::pack_model((d, widths, table)),
@@ -427,10 +669,14 @@ impl Primitive for CastAlloc {
 
     fn encode(&self, model: &[u8], vectors: ArrayView2<f32>) -> Vec<Vec<u8>> {
         let fitted = self.fitted(model);
-        let x = fitted.rotated(vectors);
+        let rotated = (!fitted.rotations.is_empty()).then(|| fitted.rotated(vectors));
+        let x: ArrayView2<'_, f32> = match &rotated {
+            Some(r) => r.view(),
+            None => vectors.view(),
+        };
         let layout = self.layout(&fitted.widths);
         if self.rescale {
-            let (levels, factors) = self.encode_rescaled(&fitted, &x);
+            let (levels, factors) = self.encode_rescaled(&fitted, x);
             return layout.pack(levels.view(), &[factors.view()]);
         }
         let cbs = self.codebooks(&fitted.widths, &fitted.table);
@@ -468,38 +714,24 @@ impl Primitive for CastAlloc {
         codes: &[&[u8]],
         child_scores: Option<ArrayView2<f32>>,
     ) -> Array2<f32> {
-        // ADC over coordinates: per query, tabulate q_j * level for every coded
-        // coordinate's levels, then each candidate is a sum of table lookups.
+        // ADC over coordinates: per query, compile q_j * level into byte/nibble tables, then
+        // scan each packed code directly instead of unpacking an (n_c x d) level matrix.
         let fitted = self.fitted(model);
-        let cbs = self.codebooks(&fitted.widths, &fitted.table);
+        let codebooks = self.codebooks(&fitted.widths, &fitted.table);
         let coded = fitted.coded();
-        let offsets: Vec<usize> = coded
-            .iter()
-            .scan(0, |at, &j| {
-                let here = *at;
-                *at += cbs[j].len();
-                Some(here)
-            })
-            .collect();
-        let (levels, factors) = self.unpack(&fitted.widths, codes); // (n_c x coded)
+        let widths: Vec<u8> = coded.iter().map(|&j| fitted.widths[j]).collect();
         let queries = fitted.rotated(queries); // <q, y R^T> = <q R, y>
-        let mut lut = Vec::with_capacity(coded.iter().map(|&j| cbs[j].len()).sum());
         let mut out = Array2::zeros((queries.nrows(), codes.len()));
-        for (qi, q) in queries.rows().into_iter().enumerate() {
-            lut.clear();
-            for &j in &coded {
-                lut.extend(cbs[j].iter().map(|&c| q[j] * c));
+        for (query, mut row) in queries.rows().into_iter().zip(out.rows_mut()) {
+            let lut = self.packed_lut(&widths, &codebooks, query);
+            for (score, &code) in row.iter_mut().zip(codes) {
+                *score = if self.rescale {
+                    let (levels, factor) = coding::split_scalar(code);
+                    lut.score_payload(levels) * factor
+                } else {
+                    lut.score_payload(code)
+                };
             }
-            for (ci, row) in levels.rows().into_iter().enumerate() {
-                out[[qi, ci]] = row
-                    .iter()
-                    .zip(&offsets)
-                    .map(|(&l, &o)| lut[o + l as usize])
-                    .sum();
-            }
-        }
-        if let Some(f) = factors {
-            math::scale_cols(&mut out, f.view());
         }
         if let Some(child) = child_scores {
             out += &child;
@@ -715,6 +947,37 @@ mod tests {
             let (self_dot, cross) = (x.dot(&x), x.dot(&c));
             assert!((self_dot - cross).abs() < 1e-3 * self_dot.max(1.0), "{self_dot} vs {cross}");
         }
+    }
+
+    #[test]
+    fn gain_lookup_matches_exact_rounding() {
+        for bits in 5..=8 {
+            let levels = codebooks::lloyd_max_normal(1 << bits);
+            let thresholds: Vec<f32> = levels.windows(2)
+                .map(|w| ((f64::from(w[0]) + f64::from(w[1])) * 0.5) as f32)
+                .collect();
+            let bucket = BucketTable::new(&levels, thresholds);
+            for i in -10000..=10000 {
+                let z = i as f32 * 0.0007;
+                let got = bucket.quantize_exact(z);
+                let want = codebooks::nearest(&levels, z);
+                assert!((levels[got] - z).abs() <= (levels[want] - z).abs() + 1e-6);
+            }
+        }
+    }
+
+    /// High-width gain selection must round at every grid point (TieredQ #80).
+    #[test]
+    fn high_width_gain_search_keeps_reconstruction_accuracy() {
+        let v = with_variances(500, &[1.0; 16], 12);
+        let mse = |bits| {
+            let cast = CastAlloc::new(bits, AllocCodebook::Normal, 8).with_rescale();
+            let model = cast.fit(v.view(), None);
+            let codes = cast.encode(&model, v.view());
+            let recon = cast.reconstruct(&model, &refs(&codes), None);
+            (&recon - &v).mapv(|x| x * x).mean().unwrap()
+        };
+        assert!(mse(8.0) < mse(6.0));
     }
 
     /// The gain search never does worse than the unscaled rounding in angle.

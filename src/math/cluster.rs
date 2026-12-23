@@ -4,7 +4,8 @@
 use linfa::traits::Fit;
 use linfa::DatasetBase;
 use linfa_clustering::{KMeans, KMeansInit};
-use ndarray::{Array1, Array2, ArrayView2};
+use ndarray::{s, Array1, Array2, ArrayView2, Axis};
+use rayon::prelude::*;
 use rand_xoshiro::rand_core::{RngCore, SeedableRng};
 use rand_xoshiro::Xoshiro256Plus;
 
@@ -14,22 +15,69 @@ use super::linalg::matmul;
 /// `‖p−c‖² = ‖p‖² − 2⟨p,c⟩ + ‖c‖²` and drops the per-point `‖p‖²` (constant in `c`),
 /// so the argmin is over `‖c‖² − 2⟨p,c⟩`.
 pub fn nearest_centroid(points: ArrayView2<f32>, centroids: ArrayView2<f32>) -> Array1<u32> {
-    let dots = matmul(points, centroids.t()); // (n × k)
-    let cnorm: Array1<f32> = centroids.rows().into_iter().map(|c| c.dot(&c)).collect();
-    dots.outer_iter()
-        .map(|row| {
-            let mut best = 0usize;
-            let mut best_val = f32::INFINITY;
-            for (k, &d) in row.iter().enumerate() {
-                let val = cnorm[k] - 2.0 * d;
-                if val < best_val {
-                    best_val = val;
-                    best = k;
+    let norms: Vec<f32> = centroids.rows().into_iter().map(|c| c.dot(&c)).collect();
+    Array1::from(assign(points, centroids.t(), &norms))
+}
+
+/// Nearest-centroid assignment via one matrix multiplication over a bounded row block.
+fn assign(points: ArrayView2<f32>, transposed: ArrayView2<f32>, norms: &[f32]) -> Vec<u32> {
+    let dots = matmul(points, transposed);
+    dots.outer_iter().map(|row| {
+        let mut best = 0usize;
+        let mut best_val = f32::INFINITY;
+        for (k, &dot) in row.iter().enumerate() {
+            let val = norms[k] - 2.0 * dot;
+            if val < best_val {
+                best_val = val;
+                best = k;
+            }
+        }
+        best as u32
+    }).collect()
+}
+
+/// Lloyd training with bounded, parallel GEMM assignment and input-order centroid sums.
+/// Seeded distinct-row init, one restart; the codebook is the same for every thread count.
+pub fn lloyd_kmeans_blocked(
+    points: ArrayView2<f32>, k: usize, iters: usize, seed_val: u64,
+) -> Array2<f32> {
+    const BLOCK_ROWS: usize = 256;
+    let n = points.nrows();
+    let d = points.ncols();
+    assert!(n > 0 && k > 0);
+    let order = super::permutation(&mut super::seed(seed_val), n);
+    let initial: Vec<usize> = (0..k).map(|i| order[i % n]).collect();
+    let mut centroids = points.select(Axis(0), &initial);
+    let mut previous = Vec::new();
+    let starts: Vec<usize> = (0..n).step_by(BLOCK_ROWS).collect();
+    for _ in 0..iters {
+        let norms: Vec<f32> = centroids.rows().into_iter().map(|c| c.dot(&c)).collect();
+        let transposed = centroids.t().as_standard_layout().to_owned();
+        let blocks: Vec<Vec<u32>> = starts.par_iter().map(|&start| {
+            assign(points.slice(s![start..(start + BLOCK_ROWS).min(n), ..]),
+                transposed.view(), &norms)
+        }).collect();
+        let ids: Vec<u32> = blocks.into_iter().flatten().collect();
+        if ids == previous { break; }
+        let mut members = vec![Vec::new(); k];
+        for (i, &id) in ids.iter().enumerate() {
+            members[id as usize].push(i);
+        }
+        // Independent clusters preserve the summation order for every worker count.
+        let updated: Vec<Vec<f32>> = members.par_iter().enumerate().map(|(c, rows)| {
+            if rows.is_empty() { return centroids.row(c).to_vec(); }
+            let mut sums = vec![0.0f64; d];
+            for &i in rows {
+                for (sum, &value) in sums.iter_mut().zip(points.row(i)) {
+                    *sum += f64::from(value);
                 }
             }
-            best as u32
-        })
-        .collect()
+            sums.into_iter().map(|sum| (sum / rows.len() as f64) as f32).collect()
+        }).collect();
+        centroids = Array2::from_shape_vec((k, d), updated.into_iter().flatten().collect()).unwrap();
+        previous = ids;
+    }
+    centroids
 }
 
 /// `k`-centroid codebook (`k × d`) over `points`, trained by linfa-clustering from a
@@ -110,6 +158,14 @@ mod tests {
     fn one_dim_codebook_is_near_lloyd_max() {
         let r = ratio_1d(7);
         assert!(r < 2.5, "1-d codebook at {r:.2}x Lloyd-Max (random init gives ~5.5x)");
+    }
+
+    #[test]
+    fn blocked_lloyd_is_independent_of_thread_count() {
+        let x = math::gaussian(&mut math::seed(7), (1500, 64));
+        let train = |threads| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
+            .install(|| lloyd_kmeans_blocked(x.view(), 16, 10, 5));
+        assert_eq!(train(1), train(4));
     }
 
     #[test]

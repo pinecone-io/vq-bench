@@ -1,7 +1,8 @@
 //! faer-backed linear algebra over ndarray matrices.
 
 use faer::{Mat, MatRef, Side};
-use ndarray::{Array1, Array2, ArrayView2, Axis};
+use ndarray::{s, Array1, Array2, ArrayView1, ArrayView2, Axis};
+use rayon::prelude::*;
 
 /// Borrow a contiguous row-major slice as a faer matrix view.
 fn as_faer(data: &[f32], nrows: usize, ncols: usize) -> MatRef<'_, f32> {
@@ -13,8 +14,26 @@ fn from_faer(m: MatRef<'_, f32>) -> Array2<f32> {
     Array2::from_shape_fn((m.nrows(), m.ncols()), |(i, j)| m[(i, j)])
 }
 
+/// `(1 x cols)` product of one row with `b`, walking `b` along its contiguous axis: a single
+/// query skips the packing (and, for a transposed `b`, the copy) a GEMM would spend on it.
+fn row_matmul(row: ArrayView1<f32>, b: ArrayView2<f32>) -> Array2<f32> {
+    if b.t().is_standard_layout() {
+        let row = row.as_standard_layout();
+        return b.columns().into_iter().map(|column| row.dot(&column)).collect::<Array1<f32>>()
+            .insert_axis(Axis(0));
+    }
+    let mut out = Array1::zeros(b.ncols());
+    for (&weight, b_row) in row.iter().zip(b.rows()) {
+        out.scaled_add(weight, &b_row);
+    }
+    out.insert_axis(Axis(0))
+}
+
 /// Matrix product `a · b`.
 pub fn matmul(a: ArrayView2<f32>, b: ArrayView2<f32>) -> Array2<f32> {
+    if a.nrows() == 1 {
+        return row_matmul(a.row(0), b);
+    }
     let a = a.as_standard_layout();
     let b = b.as_standard_layout();
     let fa = as_faer(a.as_slice().unwrap(), a.nrows(), a.ncols());
@@ -23,13 +42,33 @@ pub fn matmul(a: ArrayView2<f32>, b: ArrayView2<f32>) -> Array2<f32> {
     from_faer(c.as_ref())
 }
 
-/// Gram matrix `a^T · a`, `(cols × cols)`.
+/// Gram matrix `a^T · a`, `(cols × cols)`. Large batches sum fixed row-block Grams
+/// in block order so multi-threaded `fit` stays deterministic across thread counts.
 pub fn gram(a: ArrayView2<f32>) -> Array2<f32> {
-    let a = a.as_standard_layout();
-    let fa = as_faer(a.as_slice().unwrap(), a.nrows(), a.ncols());
-    // Transpose inside faer, which reads any stride; `matmul(a.t(), a)` would copy `a`.
-    let c: Mat<f32> = fa.transpose() * fa;
-    from_faer(c.as_ref())
+    const BLOCK_ROWS: usize = 1024;
+    let n = a.nrows();
+    if n < 2 * BLOCK_ROWS {
+        let a = a.as_standard_layout();
+        let fa = as_faer(a.as_slice().unwrap(), a.nrows(), a.ncols());
+        let c: Mat<f32> = fa.transpose() * fa;
+        return from_faer(c.as_ref());
+    }
+    let starts: Vec<usize> = (0..n).step_by(BLOCK_ROWS).collect();
+    let partials: Vec<Array2<f32>> = starts
+        .par_iter()
+        .map(|&start| {
+            let slice = a.slice(s![start..(start + BLOCK_ROWS).min(n), ..]);
+            let block = slice.as_standard_layout();
+            let fa = as_faer(block.as_slice().unwrap(), block.nrows(), block.ncols());
+            let c: Mat<f32> = fa.transpose() * fa;
+            from_faer(c.as_ref())
+        })
+        .collect();
+    let mut out = Array2::zeros((a.ncols(), a.ncols()));
+    for part in partials {
+        out += &part;
+    }
+    out
 }
 
 /// Orthogonal factor `Q` of the QR decomposition of `a`.
@@ -95,6 +134,36 @@ mod tests {
     fn gram_matches_matmul_of_the_transpose() {
         let a = array![[1., 2., 3.], [4., 5., 6.]];
         assert_eq!(gram(a.view()), matmul(a.t(), a.view()));
+    }
+
+    #[test]
+    fn single_row_matmul_matches_the_batch_in_both_layouts() {
+        let a = crate::math::gaussian(&mut crate::math::seed(5), (3, 40));
+        let b = crate::math::gaussian(&mut crate::math::seed(6), (40, 17));
+        let transposed = b.t().as_standard_layout().to_owned();
+        let batch = matmul(a.view(), b.view());
+        for i in 0..a.nrows() {
+            let row = a.slice(s![i..=i, ..]);
+            for product in [matmul(row, b.view()), matmul(row, transposed.t())] {
+                for (x, y) in product.iter().zip(batch.row(i)) {
+                    assert!((x - y).abs() < 1e-4, "{x} vs {y}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parallel_gram_matches_sequential_and_is_thread_independent() {
+        let a = crate::math::gaussian(&mut crate::math::seed(9), (2500, 16));
+        let run = |threads| rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap()
+            .install(|| gram(a.view()));
+        let g1 = run(1);
+        let g4 = run(4);
+        assert_eq!(g1, g4);
+        let direct = matmul(a.t(), a.view());
+        for (x, y) in g4.iter().zip(direct.iter()) {
+            assert!((x - y).abs() < 1e-2, "{x} vs {y}");
+        }
     }
 
     /// An indefinite symmetric matrix: descending eigenvalues, orthonormal eigenvectors,
