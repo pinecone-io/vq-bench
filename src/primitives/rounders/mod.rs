@@ -19,4 +19,6 @@ primitives! { Primitive:
     cast_hamming => CastHamming,
     kmeans => Kmeans,
     cast_alloc => CastAlloc,
+    kmeans_corrected => KmeansCorrected,
+    manifolds => Manifolds,
 }

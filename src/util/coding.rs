@@ -12,7 +12,7 @@
 //!    feeds `code_bytes`), and decoding (`unpack::<K>`) -- so the three can never
 //!    disagree, and levels read from the front while scalars read from the tail.
 //!    `MixedLayout` is the same contract for levels of per-position widths, which a
-//!    stage reads off its fitted model.
+//!    stage reads off its fitted model, again with optional trailing scalars.
 //! 3. FRAMING belongs to the pipeline (`put_len`/`take_len`/`take`) -- primitives
 //!    never frame, length-prefix, or pack across vectors.
 //!
@@ -183,8 +183,8 @@ fn write_f32s(buf: &mut Vec<u8>, xs: &[f32]) {
 /// Read little-endian `f32`s.
 fn read_f32s(bytes: &[u8]) -> Vec<f32> {
     bytes
-        .chunks_exact(4)
-        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .as_chunks::<4>().0.iter().copied()
+        .map(f32::from_le_bytes)
         .collect()
 }
 
@@ -263,11 +263,13 @@ impl CodeLayout {
 }
 
 /// The fixed byte layout of one per-vector code whose levels have *per-position*
-/// widths: level `j` is `widths[j]` bits (`1..=MAX_BITS`), packed in order. The
-/// widths are learned at fit and read off the model, so the same value drives
-/// `byte_len`, `pack`, and `unpack` exactly as [`CodeLayout`] does.
+/// widths: level `j` is `widths[j]` bits (`1..=MAX_BITS`), packed in order, then
+/// `scalars` trailing `f32` columns. The widths are learned at fit and read off the
+/// model, so the same value drives `byte_len`, `pack`, and `unpack` exactly as
+/// [`CodeLayout`] does.
 pub(crate) struct MixedLayout {
     widths: Vec<u8>,
+    scalars: usize,
 }
 
 impl MixedLayout {
@@ -276,25 +278,34 @@ impl MixedLayout {
         debug_assert!(widths
             .iter()
             .all(|&b| (1..=CodeLayout::MAX_BITS).contains(&b)));
-        Self { widths }
+        Self { widths, scalars: 0 }
     }
 
-    /// Fixed byte length of one code: `ceil(sum(widths) / 8)`.
+    /// `k` trailing per-vector `f32` columns.
+    pub(crate) fn scalars(mut self, k: usize) -> Self {
+        self.scalars = k;
+        self
+    }
+
+    /// Fixed byte length of one code: `ceil(sum(widths) / 8)` plus the scalars.
     pub(crate) fn byte_len(&self) -> usize {
         self.widths
             .iter()
             .map(|&b| b as usize)
             .sum::<usize>()
             .div_ceil(8)
+            + self.scalars * 4
     }
 
-    /// Fresh codes: bit-pack each row of `levels` (`n x widths.len()`).
-    pub(crate) fn pack(&self, levels: ArrayView2<u32>) -> Vec<Vec<u8>> {
+    /// Fresh codes: bit-pack each row of `levels` (`n x widths.len()`), then append the
+    /// scalar columns.
+    pub(crate) fn pack(&self, levels: ArrayView2<u32>, scalars: &[ArrayView1<f32>]) -> Vec<Vec<u8>> {
         debug_assert_eq!(
             levels.ncols(),
             self.widths.len(),
             "levels width != layout widths"
         );
+        debug_assert_eq!(scalars.len(), self.scalars, "scalar count != layout scalars");
         let mut codes = vec![Vec::new(); levels.nrows()];
         for (code, row) in codes.iter_mut().zip(levels.rows()) {
             bitpack_into(
@@ -304,18 +315,44 @@ impl MixedLayout {
                     .zip(self.widths.iter().map(|&b| b as u32)),
             );
         }
+        pack_scalars(&mut codes, scalars);
         codes
     }
 
-    /// Split codes back into the `(n x widths.len())` level matrix.
-    pub(crate) fn unpack(&self, codes: &[&[u8]]) -> Array2<u32> {
+    /// Split codes back into the `(n x widths.len())` level matrix and the `K` scalar
+    /// columns.
+    pub(crate) fn unpack<const K: usize>(&self, codes: &[&[u8]]) -> (Array2<u32>, [Array1<f32>; K]) {
+        debug_assert_eq!(K, self.scalars, "unpack::<K>: K != layout scalars");
         let d = self.widths.len();
         let mut flat = Vec::with_capacity(codes.len() * d);
         for code in codes {
             unpack_bits_into(code, self.widths.iter().map(|&b| b as u32), &mut flat);
         }
-        Array2::from_shape_vec((codes.len(), d), flat).unwrap()
+        let levels = Array2::from_shape_vec((codes.len(), d), flat).unwrap();
+        (levels, unpack_scalars::<K>(codes))
     }
+}
+
+// --- nested leading index --------------------------------------------------
+
+/// `index` as a one-byte code.
+pub(crate) fn index_byte(index: usize) -> [u8; 1] {
+    [u8::try_from(index).expect("index fits in a byte")]
+}
+
+/// Turn the index `i < stride` leading `code` into `outer * stride + i`.
+pub(crate) fn nest_index(code: &mut [u8], outer: usize, stride: usize) {
+    let inner = code[0] as usize;
+    // An index past its range would decode as another region's row, so this stays on in release.
+    assert!(inner < stride, "leading index {inner} does not fit in a range of {stride}");
+    code[0] = index_byte(outer * stride + inner)[0];
+}
+
+/// The `outer` index of a nested code, and the code as it was before `nest_index`.
+pub(crate) fn unnest_index(code: &[u8], stride: usize) -> (usize, Vec<u8>) {
+    let mut inner = code.to_vec();
+    inner[0] = index_byte(code[0] as usize % stride)[0];
+    (code[0] as usize / stride, inner)
 }
 
 // --- per-vector code engine (private; reached only via CodeLayout) ---------
@@ -447,11 +484,25 @@ mod tests {
         let maxes: Vec<u32> = widths.iter().map(|&b| (1u32 << b) - 1).collect();
         let levels = Array2::from_shape_vec((2, 8), [maxes.clone(), vec![0; 8]].concat()).unwrap();
         let layout = MixedLayout::new(widths);
-        let codes = layout.pack(levels.view());
+        let codes = layout.pack(levels.view(), &[]);
         assert_eq!(codes[0].len(), layout.byte_len()); // 36 bits -> 5 bytes
         assert_eq!(layout.byte_len(), 5);
         let refs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
-        assert_eq!(layout.unpack(&refs), levels);
+        assert_eq!(layout.unpack::<0>(&refs).0, levels);
+    }
+
+    #[test]
+    fn mixed_layout_carries_trailing_scalars() {
+        let levels = array![[1u32, 6], [0, 3]]; // widths 1 and 3: 4 bits -> 1 byte
+        let factors = array![0.5f32, -2.25];
+        let layout = MixedLayout::new(vec![1, 3]).scalars(1);
+        let codes = layout.pack(levels.view(), &[factors.view()]);
+        assert_eq!(layout.byte_len(), 5);
+        assert_eq!(codes[0].len(), layout.byte_len());
+        let refs: Vec<&[u8]> = codes.iter().map(Vec::as_slice).collect();
+        let (got, [scalars]) = layout.unpack::<1>(&refs);
+        assert_eq!(got, levels);
+        assert_eq!(scalars, factors);
     }
 
     #[test]

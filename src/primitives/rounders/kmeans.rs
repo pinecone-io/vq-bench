@@ -6,7 +6,7 @@
 //! Reconstruct: y --> centroid(k) + y
 //! Score: s --> <q, centroid(k)> + s
 
-use ndarray::{Array2, ArrayView2, Axis};
+use ndarray::{Array1, Array2, ArrayView2, Axis};
 
 use crate::coding::CodeLayout;
 use crate::{coding, math, Primitive};
@@ -41,6 +41,14 @@ impl Kmeans {
     /// The code layout: one packed centroid index (`dims = 1`, dim-independent).
     fn layout(&self) -> CodeLayout {
         CodeLayout::new().bits(1, self.index_bits())
+    }
+
+    /// `|centroid|^2` of each code's centroid, gathered from the k norms.
+    pub(crate) fn sq_norms(&self, model: &[u8], codes: &[&[u8]]) -> Array1<f32> {
+        let centroids = Self::centroids(model);
+        let norms: Vec<f32> = centroids.rows().into_iter().map(|c| c.dot(&c)).collect();
+        let (idx, []) = self.layout().unpack::<0>(codes);
+        idx.column(0).iter().map(|&k| norms[k as usize]).collect()
     }
 
     /// Look each vector's code up to its centroid (the reconstruction this stage owns).
