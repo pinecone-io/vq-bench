@@ -333,6 +333,28 @@ impl MixedLayout {
     }
 }
 
+// --- nested leading index --------------------------------------------------
+
+/// `index` as a one-byte code.
+pub(crate) fn index_byte(index: usize) -> [u8; 1] {
+    [u8::try_from(index).expect("index fits in a byte")]
+}
+
+/// Turn the index `i < stride` leading `code` into `outer * stride + i`.
+pub(crate) fn nest_index(code: &mut [u8], outer: usize, stride: usize) {
+    let inner = code[0] as usize;
+    // An index past its range would decode as another region's row, so this stays on in release.
+    assert!(inner < stride, "leading index {inner} does not fit in a range of {stride}");
+    code[0] = index_byte(outer * stride + inner)[0];
+}
+
+/// The `outer` index of a nested code, and the code as it was before `nest_index`.
+pub(crate) fn unnest_index(code: &[u8], stride: usize) -> (usize, Vec<u8>) {
+    let mut inner = code.to_vec();
+    inner[0] = index_byte(code[0] as usize % stride)[0];
+    (code[0] as usize / stride, inner)
+}
+
 // --- per-vector code engine (private; reached only via CodeLayout) ---------
 //
 // Blocks are appended to each per-vector buffer: bit-packed levels then trailing

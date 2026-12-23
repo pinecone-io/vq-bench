@@ -59,3 +59,16 @@ pub(crate) fn with_variances(n: usize, variances: &[f32], seed: u64) -> Array2<f
     }
     x
 }
+
+/// Four far-apart clusters, each spreading along its own quarter of the `d` coordinates.
+pub(crate) fn local_subspaces(n: usize, d: usize, seed: u64) -> Array2<f32> {
+    let mut variances = vec![0.001f32; d];
+    variances[..d / 4].fill(1.0);
+    let mut v = with_variances(n, &variances, seed);
+    for (i, mut row) in v.rows_mut().into_iter().enumerate() {
+        let cluster = i % 4;
+        row.as_slice_mut().unwrap().rotate_right(cluster * d / 4);
+        row[cluster] += 40.0;
+    }
+    v
+}

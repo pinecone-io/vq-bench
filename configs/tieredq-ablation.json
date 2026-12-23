@@ -17,6 +17,7 @@
     { "name": "tieredq", "bits": [1, 2, 4], "correct": false },
     { "name": "tieredq", "bits": [1, 2, 4], "rotate": false },
     { "name": "tieredq", "bits": [1, 2, 4], "power": 1.0 },
+    { "name": "tieredq", "bits": [1, 2, 4], "manifolds": [2, 4] },
     { "name": "pq", "centroids": 256, "section_dim": [8, 4, 2] },
     { "name": "opq", "centroids": 256, "section_dim": [8, 4, 2] }
   ],

@@ -3,5 +3,6 @@
 
 pub(crate) mod codebooks;
 pub(crate) mod coding;
+pub(crate) mod manifold_gate;
 #[cfg(test)]
 pub(crate) mod testing;

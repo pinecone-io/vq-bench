@@ -20,4 +20,5 @@ primitives! { Primitive:
     kmeans => Kmeans,
     cast_alloc => CastAlloc,
     kmeans_corrected => KmeansCorrected,
+    manifolds => Manifolds,
 }

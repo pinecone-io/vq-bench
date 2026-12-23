@@ -2,7 +2,8 @@
 //! switchable ideas: k-means centroids with the residual coded by TC, a correction of the
 //! residual's error along its centroid, a random rotation inside each bit-width group, and a
 //! per-vector gain search with a stored factor. Every switch on is the native codec's
-//! inner-product model; turning them off one at a time is the ablation. Without a `power`, `fit`
+//! inner-product model; turning them off one at a time is the ablation. `manifolds` gives each
+//! region of the space such a model of its own. Without a `power`, `fit`
 //! picks the codec's default from the spread of the rows' norms (TieredQ #76).
 
 use anyhow::{ensure, Result};
@@ -10,17 +11,20 @@ use ndarray::{Array2, ArrayView2, Axis};
 
 use super::catalog::{get, get_or};
 use super::tc::Tc;
-use crate::coding::CodeLayout;
+use crate::coding::{put_len, take_len, CodeLayout};
+use crate::util::manifold_gate::{self, ManifoldGate};
 use crate::{
-    AllocCodebook, AllocRule, Kmeans, KmeansCorrected, Params, Pipeline, Primitive, Quantizer,
+    AllocCodebook, AllocRule, Kmeans, KmeansCorrected, Manifolds, Params, Pipeline, Primitive,
+    Quantizer,
 };
 
 /// The `tieredq` family. `power` defaults to TieredQ's weighting for the rate and the rows' norms.
 pub struct TieredQ {
-    /// Serves encode, score and reconstruct: they read the fitted widths, whatever power chose them.
-    serving: Pipeline,
-    /// The configuration `fit` rebuilds at the power it picks; `None` when `power` is given.
-    refit: Option<Refit>,
+    /// Serves encode, score and reconstruct, by manifold count (several only when `fit` picks it).
+    /// They read the fitted widths, whatever power chose them.
+    serving: Vec<(usize, Pipeline)>,
+    /// The configuration `fit` rebuilds with what it picks.
+    refit: Refit,
 }
 
 /// What `fit` needs to rebuild the pipeline at the power the rows call for.
@@ -30,6 +34,42 @@ struct Refit {
     ideas: Ideas,
     seed: u64,
     dim: usize,
+    /// Pick the power from the rows' norms.
+    auto_power: bool,
+    /// Rows the model will serve, for picking the manifold count; 0 = as many as `fit` sees.
+    expected_rows: usize,
+}
+
+impl Refit {
+    /// The manifold count whose saved code bytes best outweigh its model bytes over the database.
+    fn pick_manifolds(&self, vectors: ArrayView2<f32>) -> usize {
+        let dim = self.dim;
+        let fit_rows = vectors.nrows();
+        let gate = ManifoldGate {
+            bits_per_vector: (self.bits * dim as f32).round() as usize,
+            max_bits: self.max_bits,
+            database_rows: if self.expected_rows == 0 { fit_rows } else { self.expected_rows },
+            seed: self.seed,
+        };
+        // Floats per model: routing centroids, centroids, and each region's mean, PCA axes,
+        // sigmas and width-group rotations.
+        gate.select(vectors, |regions| {
+            let count = regions.len();
+            let routing = if count > 1 { count * dim } else { 0 };
+            let centroids = count * TieredQ::local_centroids(self.ideas.centroids, count) * dim;
+            let local: usize = regions
+                .iter()
+                .map(|widths| {
+                    let mut group = [0usize; CodeLayout::MAX_BITS as usize + 1];
+                    widths.iter().for_each(|&b| group[b as usize] += 1);
+                    let coded: usize = group[1..].iter().sum();
+                    let rotations: usize = group[1..].iter().map(|g| g * g).sum();
+                    dim + dim * dim + coded + if self.ideas.rotate { rotations } else { 0 }
+                })
+                .sum();
+            (routing + centroids + local) * size_of::<f32>()
+        })
+    }
 }
 
 /// TieredQ's ideas beyond TC with Lloyd-Max allocation and codebooks.
@@ -45,10 +85,14 @@ pub struct Ideas {
     pub rotate: bool,
     /// Search a per-vector gain and store the unbiasing factor.
     pub rescale: bool,
+    /// Regions with their own centroids, PCA and bit widths; 1 = one global model.
+    pub manifolds: usize,
 }
 
 /// The most centroids a one-byte index addresses (`Kmeans`' cap).
 const MAX_CENTROIDS: usize = 256;
+/// The most manifolds sharing the centroid byte (each keeps at least 16 centroids).
+const MAX_MANIFOLDS: usize = 16;
 /// TieredQ's default power: `FLAT_POWER` at `FLAT_BELOW` bits per dim and below, rising
 /// linearly to `FULL_POWER` half a bit later and staying there.
 const FLAT_POWER: f32 = 1.0;
@@ -69,7 +113,8 @@ fn varying_norms(vectors: ArrayView2<f32>) -> bool {
 
 impl TieredQ {
     /// `[Kmeans(centroids) ->] Center -> PcaRotate -> CastAlloc(bits, normal, normal)` with
-    /// `ideas` switched on, over input dim `dim`.
+    /// `ideas` switched on, over input dim `dim`; one such chain per region under `manifolds`,
+    /// which then split the centroid byte between them.
     pub fn pipeline(bits: f32, max_bits: u8, ideas: Ideas, seed: u64, dim: usize) -> Result<Pipeline> {
         ensure!(
             ideas.centroids == 0 || (2..=MAX_CENTROIDS).contains(&ideas.centroids),
@@ -77,6 +122,21 @@ impl TieredQ {
             ideas.centroids
         );
         ensure!(!ideas.correct || ideas.centroids > 0, "correct needs centroids");
+        ensure!(
+            (1..=MAX_MANIFOLDS).contains(&ideas.manifolds),
+            "manifolds must be in 1..={MAX_MANIFOLDS} (or 0 to pick at fit), got {}",
+            ideas.manifolds
+        );
+        if ideas.manifolds > 1 {
+            let centroids = Self::local_centroids(ideas.centroids, ideas.manifolds);
+            let local = Ideas { centroids, manifolds: 1, ..ideas };
+            let children: Vec<Pipeline> = (0..ideas.manifolds as u64)
+                .map(|m| Self::pipeline(bits, max_bits, local, seed.wrapping_add(m), dim))
+                .collect::<Result<_>>()?;
+            let manifolds = Manifolds::new(seed, children);
+            let manifolds = if centroids > 0 { manifolds.with_nested_index() } else { manifolds };
+            return Pipeline::new(dim, vec![Box::new(manifolds)]);
+        }
         let mut cast = Tc::cast(bits, AllocRule::Normal, AllocCodebook::Normal, max_bits, ideas.power)?;
         if ideas.rotate {
             cast = cast.with_rotation(seed);
@@ -95,6 +155,23 @@ impl TieredQ {
             vec![Box::new(kmeans), Box::new(residual)]
         };
         Pipeline::new(dim, stages)
+    }
+
+    /// Centroids each of `manifolds` regions gets out of the shared byte.
+    fn local_centroids(centroids: usize, manifolds: usize) -> usize {
+        centroids.min(MAX_CENTROIDS / manifolds)
+    }
+
+    /// The pipeline that fitted `model` and its own model: a picked count leads the bytes.
+    fn serving<'m>(&self, model: &'m [u8]) -> (usize, &Pipeline, &'m [u8]) {
+        if let [(count, pipeline)] = &self.serving[..] {
+            return (*count, pipeline, model);
+        }
+        let mut cur = model;
+        let picked = take_len(&mut cur);
+        let (count, pipeline) =
+            self.serving.iter().find(|(m, _)| *m == picked).expect("a candidate manifold count");
+        (*count, pipeline, cur)
     }
 
     /// TieredQ's default allocation power at `bits` per dim for rows whose norms do, or do not, vary.
@@ -116,7 +193,8 @@ impl Quantizer for TieredQ {
     }
 
     fn params() -> &'static [&'static str] {
-        &["bits", "max_bits", "power", "centroids", "correct", "rotate", "rescale"]
+        &["bits", "max_bits", "power", "centroids", "correct", "rotate", "rescale",
+            "manifolds", "expected_rows"]
     }
 
     fn describe() -> &'static str {
@@ -132,34 +210,59 @@ impl Quantizer for TieredQ {
             correct: get_or(p, "correct", true)?,
             rotate: get_or(p, "rotate", true)?,
             rescale: get_or(p, "rescale", true)?,
+            manifolds: get_or(p, "manifolds", 1)?,
         };
         let max_bits = get_or(p, "max_bits", CodeLayout::MAX_BITS)?;
-        let serving = Self::pipeline(bits, max_bits, ideas, seed, dim)?;
-        let refit = given.is_none().then_some(Refit { bits, max_bits, ideas, seed, dim });
+        let expected_rows = get_or(p, "expected_rows", 0)?;
+        let picked = [1].into_iter().chain(manifold_gate::COUNTS);
+        let counts = if ideas.manifolds == 0 { picked.collect() } else { vec![ideas.manifolds] };
+        let serving = counts
+            .into_iter()
+            .map(|manifolds| {
+                let ideas = Ideas { manifolds, ..ideas };
+                Ok((manifolds, Self::pipeline(bits, max_bits, ideas, seed, dim)?))
+            })
+            .collect::<Result<_>>()?;
+        let auto_power = given.is_none();
+        let refit = Refit { bits, max_bits, ideas, seed, dim, auto_power, expected_rows };
         Ok(Self { serving, refit })
     }
 
     fn fit(&self, vectors: ArrayView2<f32>, queries: Option<ArrayView2<f32>>) -> Vec<u8> {
-        let Some(r) = &self.refit else {
-            return self.serving.fit(vectors, queries);
-        };
-        let power = Self::default_power(r.bits, varying_norms(vectors));
-        let ideas = Ideas { power, ..r.ideas };
-        Self::pipeline(r.bits, r.max_bits, ideas, r.seed, r.dim)
-            .expect("checked at build")
-            .fit(vectors, queries)
+        let r = &self.refit;
+        let mut ideas = r.ideas;
+        if r.auto_power {
+            ideas.power = Self::default_power(r.bits, varying_norms(vectors));
+        }
+        let mut model = Vec::new();
+        if ideas.manifolds == 0 {
+            ideas.manifolds = r.pick_manifolds(vectors);
+            put_len(&mut model, ideas.manifolds);
+        }
+        let pipeline = Self::pipeline(r.bits, r.max_bits, ideas, r.seed, r.dim)
+            .expect("checked at build");
+        model.extend(pipeline.fit(vectors, queries));
+        model
     }
 
     fn encode(&self, model: &[u8], vectors: ArrayView2<f32>) -> Vec<Vec<u8>> {
-        self.serving.encode(model, vectors)
+        let (_, pipeline, model) = self.serving(model);
+        pipeline.encode(model, vectors)
     }
 
     fn reconstruct(&self, model: &[u8], codes: &[&[u8]]) -> Array2<f32> {
-        self.serving.reconstruct(model, codes, None)
+        let (_, pipeline, model) = self.serving(model);
+        pipeline.reconstruct(model, codes, None)
     }
 
     fn score(&self, model: &[u8], queries: ArrayView2<f32>, codes: &[&[u8]]) -> Array2<f32> {
-        self.serving.score(model, queries, codes, None)
+        let (_, pipeline, model) = self.serving(model);
+        pipeline.score(model, queries, codes, None)
+    }
+
+    /// `manifolds 4`, when `fit` picked the count.
+    fn fit_note(&self, model: &[u8]) -> Option<String> {
+        (self.serving.len() > 1).then(|| format!("manifolds {}", self.serving(model).0))
     }
 }
 
@@ -167,7 +270,7 @@ impl Quantizer for TieredQ {
 mod tests {
     use super::*;
     use crate::math;
-    use crate::util::testing::{assert_close, params, refs, with_variances};
+    use crate::util::testing::{assert_close, local_subspaces, params, refs, with_variances};
     use ndarray::Array2;
     use serde_json::{json, Value};
 
@@ -294,5 +397,49 @@ mod tests {
         };
         let (plain, corrected) = (err(false), err(true));
         assert!(corrected < plain, "corrected {corrected} vs plain {plain}");
+    }
+
+    #[test]
+    fn rejects_bad_manifold_counts() {
+        assert!(tieredq(&[("bits", json!(2)), ("manifolds", json!(17))], 8).is_err());
+        assert!(tieredq(&[("bits", json!(2)), ("manifolds", json!(16))], 8).is_ok());
+        assert!(tieredq(&[("bits", json!(2)), ("manifolds", json!(0))], 8).is_ok());
+    }
+
+    /// Manifolds share the centroid byte, so they add none to a row; without centroids they
+    /// take one. Either way the scores match the reconstruction.
+    #[test]
+    fn manifolds_share_the_centroid_byte() {
+        let v = blobs(800, 9);
+        let q: Array2<f32> = math::gaussian(&mut math::seed(3), (6, 12));
+        let row_bytes = |centroids: usize, manifolds: usize| {
+            let codec = tieredq(&[("bits", json!(2)), ("centroids", json!(centroids)),
+                ("correct", json!(centroids > 0)), ("manifolds", json!(manifolds))], 12).unwrap();
+            let model = codec.fit(v.view(), None);
+            let codes = codec.encode(&model, v.view());
+            let r = refs(&codes);
+            let recon = codec.reconstruct(&model, &r);
+            assert_close(&codec.score(&model, q.view(), &r), &q.dot(&recon.t()), 1e-3);
+            codes[0].len()
+        };
+        assert_eq!(row_bytes(16, 4), row_bytes(16, 1));
+        assert_eq!(row_bytes(0, 4), row_bytes(0, 1) + 1);
+    }
+
+    /// A picked count is stored with the model, which then serves like one fitted at that count.
+    #[test]
+    fn automatic_manifolds_serve_the_picked_count() {
+        let v = local_subspaces(8192, 12, 10);
+        for (expected_rows, picks_several) in [(1_000, false), (100_000_000, true)] {
+            let auto = tieredq(&[("bits", json!(2)), ("manifolds", json!(0)),
+                ("expected_rows", json!(expected_rows))], 12).unwrap();
+            let model = auto.fit(v.view(), None);
+            let (picked, _, inner) = auto.serving(&model);
+            assert_eq!(picked > 1, picks_several, "picked {picked}");
+            assert_eq!(auto.fit_note(&model), Some(format!("manifolds {picked}")));
+            let given = tieredq(&[("bits", json!(2)), ("manifolds", json!(picked))], 12).unwrap();
+            assert_eq!(inner, given.fit(v.view(), None));
+            assert_eq!(auto.encode(&model, v.view()), given.encode(inner, v.view()));
+        }
     }
 }

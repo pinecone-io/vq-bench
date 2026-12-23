@@ -61,7 +61,7 @@ const ITERS: usize = 200;
 /// Distortion drop of the N(0,1) Lloyd-Max quantizer from `b` to `b + 1` bits, from the
 /// `codebooks` tables. The high-rate model `4^-b` overstates the first bits (the 1-bit
 /// quantizer leaves 0.363, not 0.25) and understates later ones (`D(b) 4^b` rises to 2.70).
-const LM_GAIN: [f32; 8] = [
+pub(crate) const LM_GAIN: [f32; 8] = [
     6.3662e-1, 2.4590e-1, 8.2934e-2, 2.5047e-2, 6.9963e-3, 1.8604e-3, 4.8076e-4, 1.2229e-4,
 ];
 
