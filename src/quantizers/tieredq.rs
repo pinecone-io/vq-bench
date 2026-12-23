@@ -18,7 +18,8 @@ use crate::{
     Quantizer,
 };
 
-/// The `tieredq` family. `power` defaults to TieredQ's weighting for the rate and the rows' norms.
+/// The `tieredq` family. `power` defaults to TieredQ's weighting for the rate and the rows' norms,
+/// and `manifolds` to the count that saves the most bytes per vector net of its model.
 pub struct TieredQ {
     /// Serves encode, score and reconstruct, by manifold count (several only when `fit` picks it).
     /// They read the fitted widths, whatever power chose them.
@@ -85,7 +86,7 @@ pub struct Ideas {
     pub rotate: bool,
     /// Search a per-vector gain and store the unbiasing factor.
     pub rescale: bool,
-    /// Regions with their own centroids, PCA and bit widths; 1 = one global model.
+    /// Regions with their own centroids, PCA and bit widths; 1 = one global model, 0 = pick at fit.
     pub manifolds: usize,
 }
 
@@ -210,7 +211,7 @@ impl Quantizer for TieredQ {
             correct: get_or(p, "correct", true)?,
             rotate: get_or(p, "rotate", true)?,
             rescale: get_or(p, "rescale", true)?,
-            manifolds: get_or(p, "manifolds", 1)?,
+            manifolds: get_or(p, "manifolds", 0)?,
         };
         let max_bits = get_or(p, "max_bits", CodeLayout::MAX_BITS)?;
         let expected_rows = get_or(p, "expected_rows", 0)?;
